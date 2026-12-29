@@ -226,6 +226,25 @@ def main():
         state["daily_pnl"] = 0.0
         send_telegram(f"🌅 <b>New Day ({today})</b>\nDaily PnL reset. Balance: ${state['balance']:,.2f}")
 
+    # One-time live proof test for Gemini AI + Telegram
+    if not state.get("ai_tested"):
+        try:
+            test = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents="Reply with exact 2 words: AI CONNECTED",
+            )
+            ai_status = test.text.strip()
+        except Exception as e:
+            ai_status = f"Error: {e}"
+
+        send_telegram(
+            f"🤖 <b>Bot Alive & Live Check!</b>\n"
+            f"🧠 Gemini AI: <b>{ai_status}</b>\n"
+            f"📊 Pairs: BTC/USDT & GOLD (PAXG/USDT)\n"
+            f"💰 Paper Balance: ${state['balance']:,.2f}"
+        )
+        state["ai_tested"] = True
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for symbol in SYMBOLS:
         try:
@@ -234,8 +253,3 @@ def main():
             print(f"[{now}] Error on {symbol}: {e}")
 
     save_state(state)
-
-
-if __name__ == "__main__":
-    main()
-    
