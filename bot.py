@@ -116,7 +116,7 @@ def ask_gemini_ai(info):
     {{"decision": "APPROVE" or "SKIP", "confidence": 1-10, "reason": "short 1-line reason"}}
     """
     try:
-        res = client.models.generate_content model="gemini-3.5-flash-lite" contents=prompt)
+        res = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
         text = res.text.strip().replace("```json", "").replace("```", "")
         return json.loads(text)
     except Exception as e:
