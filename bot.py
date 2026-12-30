@@ -230,7 +230,7 @@ def main():
     if not state.get("ai_tested"):
         try:
             test = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite"
                 contents="Reply with exact 2 words: AI CONNECTED",
             )
             ai_status = test.text.strip()
