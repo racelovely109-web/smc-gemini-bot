@@ -2,11 +2,12 @@
   "balance": 1000.0,
   "active_trades": {},
   "daily_pnl": 0.0,
-  "current_day": "2026-12-29",
+  "current_day": "2026-12-30",
   "last_scanned_ts": {
-    "BTC/USDT": 1798577100000,
-    "PAXG/USDT": 1798577100000
+    "BTC/USDT": 1798604100000,
+    "PAXG/USDT": 1798604100000
   },
   "wins": 0,
-  "losses": 0
+  "losses": 0,
+  "ai_tested": true
 }
