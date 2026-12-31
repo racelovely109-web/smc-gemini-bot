@@ -1,50 +1,75 @@
 import os
 import json
+import time
 import ccxt
-import requests
 import pandas as pd
+import requests
 from datetime import datetime, timezone
 from google import genai
 
-# ================= CONFIGURATION =================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+# Mee kotha institutional SMC filters import
+from smc_filters import (
+    is_high_impact_news_near,
+    detect_bos,
+    detect_fvg,
+    detect_order_block,
+)
 
-# BTC + Gold (PAXG/USDT mirrors spot Gold XAUUSD on KuCoin)
-SYMBOLS = ["BTC/USDT", "PAXG/USDT"]
-TF_EXEC = "15m"
-TF_TREND = "1h"
-START_BALANCE = 1000.0
-RISK_PERCENT = 1.0
-REWARD_RATIO = 2.0
-DAILY_LOSS_LIMIT_PCT = 3.0
+# ================= CONFIG =================
+PAIRS = ["BTC/USDT", "PAXG/USDT"]
 STATE_FILE = "state.json"
-# =================================================
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.01        # 1% risk per trade
+RR_RATIO = 2.0               # 1:2 Risk-to-Reward
+DAILY_MAX_LOSS = 0.03        # 3% daily max loss limit
+MIN_GEMINI_SCORE = 7        # 7/10+ confidence (smooth setups kosam)
+NEWS_BUFFER_MINUTES = 30     # High-impact news mundu/taruvatha 30m NO TRADE
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
 exchange = ccxt.kucoin({"enableRateLimit": True})
+# ==========================================
+
+
+def send_telegram(message):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print(f"[Telegram skipped] {message}")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        requests.post(
+            url,
+            data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"Telegram error: {e}")
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            state = json.load(f)
-            # Migrate old single-symbol state cleanly
-            if "active_trades" not in state:
-                state["active_trades"] = {}
-            if "last_scanned_ts" not in state or not isinstance(state["last_scanned_ts"], dict):
-                state["last_scanned_ts"] = {}
-            return state
-    return {
-        "balance": START_BALANCE,
-        "active_trades": {},
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    default_state = {
+        "balance": INITIAL_BALANCE,
         "daily_pnl": 0.0,
-        "current_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        "last_scanned_ts": {},
-        "wins": 0,
-        "losses": 0,
+        "date": today,
+        "open_trades": {},
     }
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                state = json.load(f)
+            if state.get("date") != today:
+                state["date"] = today
+                state["daily_pnl"] = 0.0
+            state.setdefault("open_trades", {})
+            state.setdefault("balance", INITIAL_BALANCE)
+            return state
+        except Exception:
+            pass
+    return default_state
 
 
 def save_state(state):
@@ -52,207 +77,209 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
-def send_telegram(message):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        requests.post(
-            url,
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"},
-            timeout=10,
-        )
-    except Exception as e:
-        print(f"Telegram Error: {e}")
-
-
-def get_data(symbol, timeframe, limit=100):
-    ohlcv = exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
-    df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "volume"])
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+def fetch_df(symbol, timeframe, limit=100):
+    ohlcv = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    df = pd.DataFrame(
+        ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"]
+    )
     return df
 
 
-def check_smc_setup(symbol, df_1h, df_15m):
-    price_1h = df_1h["close"].iloc[-1]
-    ema50_1h = df_1h["ema50"].iloc[-1]
-    trend_1h = "BULLISH" if price_1h > ema50_1h else "BEARISH"
-
-    last = df_15m.iloc[-2]
-    prev_20 = df_15m.iloc[-22:-2]
-    prev_low = prev_20["low"].min()
-    prev_high = prev_20["high"].max()
-    avg_vol = prev_20["volume"].mean()
-
-    setup = None
-    if trend_1h == "BULLISH" and last["low"] < prev_low and last["close"] > prev_low and last["volume"] > avg_vol * 1.2:
-        setup = "BUY_SWEEP"
-    elif trend_1h == "BEARISH" and last["high"] > prev_high and last["close"] < prev_high and last["volume"] > avg_vol * 1.2:
-        setup = "SELL_SWEEP"
-
-    return {
-        "symbol": symbol,
-        "setup": setup,
-        "candle_ts": int(last["ts"]),
-        "trend_1h": trend_1h,
-        "price": float(last["close"]),
-        "low": float(last["low"]),
-        "high": float(last["high"]),
-        "volume_ratio": round(float(last["volume"] / avg_vol), 2) if avg_vol > 0 else 0.0,
-    }
-
-
-def ask_gemini_ai(info):
-    asset_name = "GOLD (PAXG/USDT)" if info["symbol"] == "PAXG/USDT" else info["symbol"]
-    prompt = f"""
-    You are an institutional Smart Money Concepts (SMC) analyst.
-    Analyze this {asset_name} setup:
-    - 1H Trend: {info['trend_1h']}
-    - Signal: {info['setup']}
-    - Current Price: {info['price']}
-    - Sweep Candle Low: {info['low']} | High: {info['high']}
-    - Volume Spike Ratio: {info['volume_ratio']}x average
-    Reply STRICTLY in JSON format:
-    {{"decision": "APPROVE" or "SKIP", "confidence": 1-10, "reason": "short 1-line reason"}}
-    """
+def ask_gemini(symbol, signal, price, sl, tp, bos, fvg_type, ob_zone):
+    if not GEMINI_API_KEY:
+        print("GEMINI_API_KEY missing -> approving with default score 7")
+        return 7, "No API key set (fallback approval)"
     try:
-        res = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
-        text = res.text.strip().replace("```json", "").replace("```", "")
-        return json.loads(text)
-    except Exception as e:
-        return {"decision": "SKIP", "confidence": 0, "reason": f"AI Error: {e}"}
-
-
-def process_symbol(symbol, state, now):
-    label = "GOLD (PAXG/USDT)" if symbol == "PAXG/USDT" else symbol
-    ticker = exchange.fetch_ticker(symbol)
-    live_price = float(ticker["last"])
-
-    # 1. Active trade TP/SL check
-    if symbol in state["active_trades"]:
-        t = state["active_trades"][symbol]
-        result = None
-        exit_price = None
-
-        if t["side"] == "LONG":
-            if live_price <= t["sl"]:
-                result, exit_price = "SL_HIT", t["sl"]
-            elif live_price >= t["tp"]:
-                result, exit_price = "TP_HIT", t["tp"]
-        else:
-            if live_price >= t["sl"]:
-                result, exit_price = "SL_HIT", t["sl"]
-            elif live_price <= t["tp"]:
-                result, exit_price = "TP_HIT", t["tp"]
-
-        if result:
-            pnl = (exit_price - t["entry"]) * t["qty"] if t["side"] == "LONG" else (t["entry"] - exit_price) * t["qty"]
-            state["balance"] += pnl
-            state["daily_pnl"] += pnl
-            if pnl > 0:
-                state["wins"] += 1
-                emoji = "🎯"
-            else:
-                state["losses"] += 1
-                emoji = "🛑"
-
-            send_telegram(
-                f"{emoji} <b>PAPER TRADE CLOSED ({result})</b>\n"
-                f"Asset: <b>{label}</b>\n"
-                f"Side: <b>{t['side']}</b> | Exit: ${exit_price:,.2f}\n"
-                f"PnL: <b>{'+' if pnl >= 0 else ''}${pnl:,.2f}</b>\n"
-                f"Balance: <b>${state['balance']:,.2f}</b>\n"
-                f"Record: {state['wins']}W / {state['losses']}L"
-            )
-            del state["active_trades"][symbol]
-        else:
-            print(f"[{now}] [{label}] Tracking {t['side']} | Live: ${live_price:,.2f}")
-        return
-
-    # 2. Scan for new setup if no active trade for this symbol
-    max_loss = state["balance"] * (DAILY_LOSS_LIMIT_PCT / 100.0)
-    if state["daily_pnl"] <= -max_loss:
-        print(f"[{now}] [{label}] Daily loss limit reached. Pausing.")
-        return
-
-    df_15m = get_data(symbol, TF_EXEC, 50)
-    closed_ts = int(df_15m["ts"].iloc[-2])
-
-    if closed_ts != state["last_scanned_ts"].get(symbol):
-        state["last_scanned_ts"][symbol] = closed_ts
-        df_1h = get_data(symbol, TF_TREND, 100)
-        info = check_smc_setup(symbol, df_1h, df_15m)
-
-        if info["setup"]:
-            ai = ask_gemini_ai(info)
-            if ai.get("decision") == "APPROVE" and ai.get("confidence", 0) >= 7:
-                entry = info["price"]
-                if info["setup"] == "BUY_SWEEP":
-                    side, sl = "LONG", info["low"]
-                    risk_unit = entry - sl
-                    tp = entry + (risk_unit * REWARD_RATIO)
-                else:
-                    side, sl = "SHORT", info["high"]
-                    risk_unit = sl - entry
-                    tp = entry - (risk_unit * REWARD_RATIO)
-
-                if risk_unit > 0:
-                    risk_usd = state["balance"] * (RISK_PERCENT / 100.0)
-                    qty = risk_usd / risk_unit
-                    state["active_trades"][symbol] = {
-                        "side": side, "entry": entry, "sl": sl, "tp": tp,
-                        "qty": qty, "confidence": ai["confidence"], "reason": ai["reason"]
-                    }
-                    send_telegram(
-                        f"✅ <b>NEW PAPER TRADE ({side})</b>\n"
-                        f"Asset: <b>{label}</b>\n"
-                        f"Entry: <b>${entry:,.2f}</b>\n"
-                        f"SL: ${sl:,.2f} | TP: ${tp:,.2f}\n"
-                        f"AI Score: <b>{ai['confidence']}/10</b>\n"
-                        f"Reason: {ai['reason']}"
-                    )
-        else:
-            print(f"[{now}] [{label}] Price: ${live_price:,.2f} | 1H: {info['trend_1h']} | No sweep.")
-    else:
-        print(f"[{now}] [{label}] Same 15m candle already scanned.")
-
-
-def main():
-    state = load_state()
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    if today != state["current_day"]:
-        state["current_day"] = today
-        state["daily_pnl"] = 0.0
-        send_telegram(f"🌅 <b>New Day ({today})</b>\nDaily PnL reset. Balance: ${state['balance']:,.2f}")
-
-    # One-time live proof test for Gemini AI + Telegram
-    if not state.get("ai_tested"):
-        try:
-            test = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents="Reply with exact 2 words: AI CONNECTED",
-            )
-            ai_status = test.text.strip()
-        except Exception as e:
-            ai_status = f"Error: {e}"
-
-        send_telegram(
-            f"🤖 <b>Bot Alive & Live Check!</b>\n"
-            f"🧠 Gemini AI: <b>{ai_status}</b>\n"
-            f"📊 Pairs: BTC/USDT & GOLD (PAXG/USDT)\n"
-            f"💰 Paper Balance: ${state['balance']:,.2f}"
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        prompt = (
+            f"You are an institutional crypto & gold SMC trading analyst.\n"
+            f"Pair: {symbol}\nDirection: {signal}\n"
+            f"Entry: {price:.2f} | SL: {sl:.2f} | TP: {tp:.2f}\n"
+            f"Confirmations: 1H EMA50 aligned, {bos}, {fvg_type}, OB zone={ob_zone}.\n"
+            f"Give a confidence score from 1 to 10 and ONE short reason.\n"
+            f"Respond ONLY in JSON: {{\"score\": 7, \"reason\": \"...\"}}"
         )
-        state["ai_tested"] = True
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+        )
+        text = resp.text.strip().replace("```json", "").replace("```", "").strip()
+        data = json.loads(text)
+        return int(data.get("score", 0)), str(data.get("reason", ""))
+    except Exception as e:
+        print(f"Gemini error: {e}")
+        return 0, f"Gemini error: {e}"
 
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for symbol in SYMBOLS:
+
+def manage_open_trade(pair, current_price, state):
+    trade = state["open_trades"].get(pair)
+    if not trade:
+        return
+
+    side = trade["side"]
+    entry = trade["entry"]
+    sl = trade["sl"]
+    tp = trade["tp"]
+    qty = trade["qty"]
+
+    closed = False
+    pnl = 0.0
+    result = ""
+
+    if side == "BUY":
+        if current_price <= sl:
+            pnl = (sl - entry) * qty
+            result = "SL HIT"
+            closed = True
+        elif current_price >= tp:
+            pnl = (tp - entry) * qty
+            result = "TP HIT"
+            closed = True
+    elif side == "SELL":
+        if current_price >= sl:
+            pnl = (entry - sl) * qty
+            result = "SL HIT"
+            closed = True
+        elif current_price <= tp:
+            pnl = (entry - tp) * qty
+            result = "TP HIT"
+            closed = True
+
+    if closed:
+        state["balance"] += pnl
+        state["daily_pnl"] += pnl
+        del state["open_trades"][pair]
+        save_state(state)
+        msg = (
+            f"TRADE CLOSED ({result})\n"
+            f"Pair: {pair} ({side})\n"
+            f"Entry: {entry:.2f} | Exit: {current_price:.2f}\n"
+            f"PnL: ${pnl:+.2f}\n"
+            f"Balance: ${state['balance']:.2f}"
+        )
+        print(msg)
+        send_telegram(msg)
+    else:
+        print(
+            f"[{pair}] Active {side} @ {entry:.2f} | Price: {current_price:.2f} | SL: {sl:.2f} | TP: {tp:.2f}"
+        )
+
+
+def run_bot():
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    print(f"\n=== SMC + Gemini Upgraded Bot | {now_str} ===")
+
+    state = load_state()
+
+    # 1. Manage existing open trades first (even during news)
+    for pair in PAIRS:
+        if pair in state["open_trades"]:
+            try:
+                ticker = exchange.fetch_ticker(pair)
+                manage_open_trade(pair, float(ticker["last"]), state)
+            except Exception as e:
+                print(f"[{pair}] Trade manage error: {e}")
+
+    # 2. Check Daily Max Loss Limit
+    if state["daily_pnl"] <= -(INITIAL_BALANCE * DAILY_MAX_LOSS):
+        print(f"Daily max loss reached (${state['daily_pnl']:.2f}). Stopping new trades.")
+        return
+
+    # 3. High-Impact USD News Shield
+    news_blocked, news_msg = is_high_impact_news_near(buffer_minutes=NEWS_BUFFER_MINUTES)
+    if news_blocked:
+        print(f"News Shield Active -> {news_msg}")
+        return
+    print(f"News Shield: {news_msg}")
+
+    # 4. Scan Pairs for New Institutional SMC Setups
+    for pair in PAIRS:
+        if pair in state["open_trades"]:
+            continue
+
         try:
-            process_symbol(symbol, state, now)
-        except Exception as e:
-            print(f"[{now}] Error on {symbol}: {e}")
+            df_1h = fetch_df(pair, "1h", limit=100)
+            df_15m = fetch_df(pair, "15m", limit=60)
 
-    save_state(state)
+            df_1h["ema50"] = df_1h["close"].ewm(span=50, adjust=False).mean()
+            price = float(df_15m["close"].iloc[-1])
+            ema50 = float(df_1h["ema50"].iloc[-1])
+            trend = "BULLISH" if price > ema50 else "BEARISH"
+
+            # SMC Filters from smc_filters.py
+            bos = detect_bos(df_15m, lookback=10)
+            fvg_type, fvg_zone = detect_fvg(df_15m)
+            ob_zone = None
+            signal = None
+
+            if trend == "BULLISH" and bos == "BULLISH_BOS" and fvg_type == "BULLISH_FVG":
+                ob_zone = detect_order_block(df_15m, "BUY")
+                if ob_zone:
+                    signal = "BUY"
+            elif trend == "BEARISH" and bos == "BEARISH_BOS" and fvg_type == "BEARISH_FVG":
+                ob_zone = detect_order_block(df_15m, "SELL")
+                if ob_zone:
+                    signal = "SELL"
+
+            print(
+                f"[{pair}] Price: {price:.2f} | 1H: {trend} | BOS: {bos} | FVG: {fvg_type} | Signal: {signal}"
+            )
+
+            if not signal:
+                continue
+
+            # Calculate SL (Order Block edge) & TP (1:2 RR)
+            if signal == "BUY":
+                sl = min(ob_zone[0], price * 0.996)
+                risk_dist = price - sl
+                if risk_dist <= 0:
+                    continue
+                tp = price + (risk_dist * RR_RATIO)
+            else:
+                sl = max(ob_zone[1], price * 1.004)
+                risk_dist = sl - price
+                if risk_dist <= 0:
+                    continue
+                tp = price - (risk_dist * RR_RATIO)
+
+            # Gemini AI Validation
+            score, reason = ask_gemini(pair, signal, price, sl, tp, bos, fvg_type, ob_zone)
+            print(f"[{pair}] Gemini AI Score: {score}/10 | Reason: {reason}")
+
+            if score < MIN_GEMINI_SCORE:
+                print(f"[{pair}] Setup rejected by Gemini AI (score < {MIN_GEMINI_SCORE})")
+                continue
+
+            # Position Sizing (1% risk)
+            risk_amount = state["balance"] * RISK_PER_TRADE
+            qty = risk_amount / risk_dist
+
+            state["open_trades"][pair] = {
+                "side": signal,
+                "entry": price,
+                "sl": sl,
+                "tp": tp,
+                "qty": qty,
+                "opened_at": now_str,
+            }
+            save_state(state)
+
+            msg = (
+                f"NEW SMC TRADE OPENED\n"
+                f"Pair: {pair} ({signal})\n"
+                f"Entry: {price:.2f}\n"
+                f"SL: {sl:.2f} | TP: {tp:.2f} (1:2 RR)\n"
+                f"Filters: {bos} + {fvg_type} + OB\n"
+                f"Gemini Score: {score}/10\n"
+                f"Reason: {reason}\n"
+                f"Balance: ${state['balance']:.2f}"
+            )
+            print(msg)
+            send_telegram(msg)
+
+        except Exception as e:
+            print(f"[{pair}] Scan error: {e}")
+
+
 if __name__ == "__main__":
-    main()
-    
+    run_bot()
